@@ -1,10 +1,11 @@
 package ignite3
 
 import (
-	"fmt"
-	"time"
 	"bytes"
+	"context"
+	"fmt"
 	"reflect"
+	"time"
 
 	"github.com/GHKyle/ignite3-go-client/binary/errors"
 )
@@ -50,8 +51,12 @@ type QuerySQLPage struct {
 
 // QuerySQLResult output from QuerySQL func
 type QuerySQLResult struct {
-	// Cursor id. Can be closed with ResourceClose func.
+	// ResponseId is the id of the request that produced this result. It is NOT a cursor id:
+	// closing a cursor with it leaves the server cursor open.
 	ResponseId int64
+	// ResourceId is the server side cursor id. It must be closed with ResourceClose whenever
+	// HasMore is true, otherwise the cursor and the implicit transaction it holds stay open
+	// on the server until the connection drops.
 	ResourceId int64
 	Metadata   *ResultSetMetadata
 	
@@ -111,7 +116,6 @@ func ReadQuerySQLResponseHeader(result QuerySQLResult, response *ResponseOperati
 	if Debug { fmt.Printf("DEBUG in (c *client) QuerySQL : resource id = %x\n", result.ResourceId) }
 
 	if result.HasRowSet, err = ReadPackedBool(response.message); err != nil {
-		fmt.Printf("coincoin 3\n")
 		return result, errors.Wrapf(err, "failed to read has row set")
 	}
 	// REMOVE ME
@@ -241,7 +245,7 @@ func (c *client) QuerySQL(query QuerySQLData) (QuerySQLResult, error) {
 	}
 
 	// request and response
-	req := NewRequestOperation(OpSqlExecute, c.RequestId, bufr.Bytes())
+	req := NewRequestOperation(OpSqlExecute, c.nextRequestID(), bufr.Bytes())
 	res := NewResponseOperation(req.RequestId)
 
 	// execute operation
@@ -261,7 +265,6 @@ func (c *client) QuerySQL(query QuerySQLData) (QuerySQLResult, error) {
 	/* Read ResultSet MetaData */
 	rsMetadata, err := NewResultSetMetadataFromReader(res.message)
 	if err != nil {
-		fmt.Printf("ERREUR : %v\n", err)
 		return QuerySQLResult{}, err
 	}
 	if Debug { fmt.Printf("DEBUG: rsMetadata = %v\n", rsMetadata) }
@@ -334,6 +337,11 @@ func (c *client) QuerySQL(query QuerySQLData) (QuerySQLResult, error) {
 
 // QuerySQLCursorGetPage retrieves the next SQL query cursor page by cursor id from QuerySQL.
 func (c *client) QuerySQLCursorGetPage(id int64, metadata *ResultSetMetadata) (QuerySQLResult, error) {
+	return c.QuerySQLCursorGetPageContext(context.Background(), id, metadata)
+}
+
+// QuerySQLCursorGetPageContext is QuerySQLCursorGetPage honoring ctx.
+func (c *client) QuerySQLCursorGetPageContext(ctx context.Context, id int64, metadata *ResultSetMetadata) (QuerySQLResult, error) {
 	// FIXME: Devrait être une QuerySQLPage
 	var r QuerySQLResult
 	r.ResourceId = id
@@ -346,11 +354,11 @@ func (c *client) QuerySQLCursorGetPage(id int64, metadata *ResultSetMetadata) (Q
 	}
 
 	// request and response
-	req := NewRequestOperation(OpSqlCursorNextPage, c.RequestId, bufr.Bytes())
+	req := NewRequestOperation(OpSqlCursorNextPage, c.nextRequestID(), bufr.Bytes())
 	res := NewResponseOperation(req.RequestId)
 
 	// execute operation
-	if err := c.Do(req, res); err != nil {
+	if err := c.DoContext(ctx, req, res); err != nil {
 		return r, errors.Wrapf(err, "failed to execute SQL_CURSOR_NEXT_PAGE operation")
 	}
 	if err := res.CheckStatus(); err != nil {
@@ -403,7 +411,7 @@ func (c *client) QuerySQLCursorGetPage(id int64, metadata *ResultSetMetadata) (Q
 						case "DATE", "TIME", "DATETIME", "TIMESTAMP":
 							value = value.(time.Time).String()
 						default:
-							return QuerySQLResult{}, errors.Errorf("Unsupported column type: %s at %d", colType.SQLTypeName, j)
+							return r, errors.Errorf("Unsupported column type: %s at %d", colType.SQLTypeName, j)
 					}
 			}
 			row[colName] = value
@@ -422,6 +430,11 @@ func (c *client) QuerySQLCursorGetPage(id int64, metadata *ResultSetMetadata) (Q
 }
 
 func (c *client) QuerySQLFieldsRaw(data QuerySQLFieldsData) (*ResponseOperation, error) {
+	return c.QuerySQLFieldsRawContext(context.Background(), data)
+}
+
+// QuerySQLFieldsRawContext is QuerySQLFieldsRaw honoring ctx.
+func (c *client) QuerySQLFieldsRawContext(ctx context.Context, data QuerySQLFieldsData) (*ResponseOperation, error) {
 	var bufr bytes.Buffer
 
 	// Build operation specific data
@@ -498,11 +511,11 @@ func (c *client) QuerySQLFieldsRaw(data QuerySQLFieldsData) (*ResponseOperation,
 	}
 
 	// request and response
-	req := NewRequestOperation(OpSqlExecute, c.RequestId, bufr.Bytes())
+	req := NewRequestOperation(OpSqlExecute, c.nextRequestID(), bufr.Bytes())
 	res := NewResponseOperation(req.RequestId)
 
 	// execute operation
-	if err := c.Do(req, res); err != nil {
+	if err := c.DoContext(ctx, req, res); err != nil {
 		return nil, errors.Wrapf(err, "failed to execute SQL_EXECUTE operation")
 	}
 	if err := res.CheckStatus(); err != nil {
@@ -514,6 +527,11 @@ func (c *client) QuerySQLFieldsRaw(data QuerySQLFieldsData) (*ResponseOperation,
 
 // QuerySQLFields performs SQL fields query.
 func (c *client) QuerySQLFields(data QuerySQLFieldsData) (QuerySQLResult, error) {
+	return c.QuerySQLFieldsContext(context.Background(), data)
+}
+
+// QuerySQLFieldsContext is QuerySQLFields honoring ctx.
+func (c *client) QuerySQLFieldsContext(ctx context.Context, data QuerySQLFieldsData) (QuerySQLResult, error) {
 	var r QuerySQLResult
 	var err error
 
@@ -523,7 +541,7 @@ func (c *client) QuerySQLFields(data QuerySQLFieldsData) (QuerySQLResult, error)
 	sqlDirectMappingSupported := false
 	
 	var res *ResponseOperation
-	if res, err = c.QuerySQLFieldsRaw(data); err != nil {
+	if res, err = c.QuerySQLFieldsRawContext(ctx, data); err != nil {
 		return r, err
 	}
 
@@ -536,7 +554,6 @@ func (c *client) QuerySQLFields(data QuerySQLFieldsData) (QuerySQLResult, error)
 
 	/* Read ResultSet MetaData */
 	if r.Metadata, err = NewResultSetMetadataFromReader(res.message); err != nil {
-		fmt.Printf("ERREUR : %v\n", err)
 		return r, err
 	}
 	if Debug { fmt.Printf("DEBUG: rsMetadata = %v\n", r.Metadata) }
@@ -573,7 +590,6 @@ func (c *client) QuerySQLFields(data QuerySQLFieldsData) (QuerySQLResult, error)
 			if tuple, err = NewTupleFromByteArrayWithMetadata(r.Metadata, bytes); err != nil {
 				return r, errors.Wrapf(err, "failed to parse row tuple")
 			}
-			abortRow := false
 			for j, _ := range r.Metadata.Columns {
 				if colType, err = r.Metadata.GetColumnTypeById(j); err != nil {
 					return r, errors.Wrapf(err, "failed to get column type parsing rows")
@@ -595,31 +611,72 @@ func (c *client) QuerySQLFields(data QuerySQLFieldsData) (QuerySQLResult, error)
 							case "DATE", "TIME", "DATETIME", "TIMESTAMP":
 								value = value.(time.Time).String()
 							default:
-								return QuerySQLResult{}, errors.Errorf("Unsupported column type: %s at %d", colType.SQLTypeName, j)
+								return r, errors.Errorf("Unsupported column type: %s at %d", colType.SQLTypeName, j)
 						}
 				}
 				row[colName] = value
 			}
-			if !abortRow {
-				r.Rows[i] = row
-			}
+			r.Rows[i] = row
 		}
 	}
 
 	return r, nil
 }
 
+// QuerySQLFieldsCursorGetPageRaw retrieves the next page of a QuerySQLFields cursor and returns the
+// raw response, so the SQL driver can stream rows without materializing them in a map.
+func (c *client) QuerySQLFieldsCursorGetPageRaw(id int64) (*ResponseOperation, error) {
+	return c.QuerySQLFieldsCursorGetPageRawContext(context.Background(), id)
+}
+
+// QuerySQLFieldsCursorGetPageRawContext is QuerySQLFieldsCursorGetPageRaw honoring ctx.
+func (c *client) QuerySQLFieldsCursorGetPageRawContext(ctx context.Context, id int64) (*ResponseOperation, error) {
+	var bufr bytes.Buffer
+
+	// The cursor id must be written to the request body: OP_SQL_CURSOR_NEXT_PAGE reads it from
+	// the payload, there is no other place where the server could pick it up.
+	if err := WritePackedInt64(&bufr, id); err != nil {
+		return nil, errors.Wrapf(err, "failed to encode cursor id")
+	}
+
+	req := NewRequestOperation(OpSqlCursorNextPage, c.nextRequestID(), bufr.Bytes())
+	res := NewResponseOperation(req.RequestId)
+
+	if err := c.DoContext(ctx, req, res); err != nil {
+		return nil, errors.Wrapf(err, "failed to execute SQL_CURSOR_NEXT_PAGE operation")
+	}
+	if err := res.CheckStatus(); err != nil {
+		return nil, err
+	}
+
+	return res, nil
+}
+
+// ResourceClose closes a server side resource, such as a query cursor.
 func (c *client) ResourceClose(resourceId int64) error {
-	var err error
+	return c.ResourceCloseContext(context.Background(), resourceId)
+}
+
+// ResourceCloseContext is ResourceClose honoring ctx.
+func (c *client) ResourceCloseContext(ctx context.Context, resourceId int64) error {
 	if resourceId == 0 {
+		// The server answered with a nil resource id: no cursor was opened.
 		return nil
 	}
 
-	req := NewRequestOperation(OpSqlCursorClose, c.RequestId, nil)
+	// The cursor id MUST be part of the payload: OP_SQL_CURSOR_CLOSE reads it from the request
+	// body, so an empty payload closes nothing and the server keeps the cursor - together with
+	// the implicit transaction it holds - until the connection drops.
+	var bufr bytes.Buffer
+	if err := WritePackedInt64(&bufr, resourceId); err != nil {
+		return errors.Wrapf(err, "failed to encode cursor id")
+	}
+
+	req := NewRequestOperation(OpSqlCursorClose, c.nextRequestID(), bufr.Bytes())
 	res := NewResponseOperation(req.RequestId)
 
 	// execute operation
-	if err = c.Do(req, res); err != nil {
+	if err := c.DoContext(ctx, req, res); err != nil {
 		return errors.Wrapf(err, "failed to execute SQL_CURSOR_CLOSE operation")
 	}
 	if err := res.CheckStatus(); err != nil {

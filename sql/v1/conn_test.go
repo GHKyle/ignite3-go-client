@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/GHKyle/ignite3-go-client/binary/v1"
+	ignite "github.com/GHKyle/ignite3-go-client/binary/v1"
 	"github.com/GHKyle/ignite3-go-client/sql/common"
 )
 

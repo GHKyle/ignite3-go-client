@@ -113,7 +113,7 @@ func (c *client) GetTableSchema(tableId int) (*TableSchema, error) {
 		return nil, errors.Wrapf(err, "failed to write schema version marker")
 	}
 
-	req := NewRequestOperation(OpSchemaGet, c.RequestId, buf.Bytes())
+	req := NewRequestOperation(OpSchemaGet, c.nextRequestID(), buf.Bytes())
 	res := NewResponseOperation(req.RequestId)
 
 	if err := c.Do(req, res); err != nil {
@@ -239,7 +239,7 @@ func (c *client) tableIdByName(qualifiedName string) (int, string, error) {
 		return 0, "", errors.Wrapf(err, "failed to write table name")
 	}
 
-	req := NewRequestOperation(OpTableGet, c.RequestId, buf.Bytes())
+	req := NewRequestOperation(OpTableGet, c.nextRequestID(), buf.Bytes())
 	res := NewResponseOperation(req.RequestId)
 
 	if err := c.Do(req, res); err != nil {

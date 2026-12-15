@@ -10,7 +10,7 @@ import (
 
 func (c *client) GetTables() (map[int64]string, error) {
 	// request and response
-	req := NewRequestOperation(OpTablesGet, c.RequestId, nil)
+	req := NewRequestOperation(OpTablesGet, c.nextRequestID(), nil)
 	res := NewResponseOperation(req.RequestId)
 	
 	// execute operation
@@ -43,7 +43,7 @@ func (c *client) GetTable(table string) error {
 	var bufr bytes.Buffer
 	WritePackedString(&bufr, table)
 	// request and response
-	req := NewRequestOperation(OpTableGet, c.RequestId, bufr.Bytes())
+	req := NewRequestOperation(OpTableGet, c.nextRequestID(), bufr.Bytes())
 	res := NewResponseOperation(req.RequestId)
 
 	// execute operation
@@ -61,7 +61,9 @@ func (c *client) GetTable(table string) error {
 		return errors.Wrapf(err, "failed to read pairs count")
 	}
 	// REMOVE ME
-	fmt.Printf("DEBUG in (c *client) GetTables() : count = %x\n", count)
+	if Debug {
+		fmt.Printf("DEBUG in (c *client) GetTables() : count = %x\n", count)
+	}
 	
 	data := make(map[int64]string)
 	for i := 0; i < int(count); i++ {

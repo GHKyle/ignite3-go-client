@@ -14,18 +14,25 @@ import (
 	"github.com/GHKyle/ignite3-go-client/sql/common"
 )
 
+// cursorCloseTimeout bounds the explicit close of a server cursor.
+const cursorCloseTimeout = 30 * time.Second
+
 // SQL connection struct
 type conn struct {
 	debugID string
 	info    common.ConnInfo
 	client  ignite3.Client
-
-	driver.Conn
-	driver.ExecerContext
-	driver.Pinger
-	driver.QueryerContext
-	driver.NamedValueChecker
 }
+
+// conn must implement every driver capability it advertises at compile time. Embedding the
+// driver interfaces instead would hide a missing method behind a nil field.
+var (
+	_ driver.Conn               = (*conn)(nil)
+	_ driver.ExecerContext      = (*conn)(nil)
+	_ driver.QueryerContext     = (*conn)(nil)
+	_ driver.Pinger             = (*conn)(nil)
+	_ driver.NamedValueChecker  = (*conn)(nil)
+)
 
 // isConnected return true if connection to the cluster is active
 func (c *conn) isConnected() bool {
@@ -33,11 +40,11 @@ func (c *conn) isConnected() bool {
 }
 
 // resourceClose closes a resource, such as query cursor.
-func (c *conn) resourceClose(id int64) error {
+func (c *conn) resourceClose(ctx context.Context, id int64) error {
 	if !c.isConnected() {
 		return driver.ErrBadConn
 	}
-	return c.client.ResourceClose(id)
+	return c.client.ResourceCloseContext(ctx, id)
 }
 
 // <driver.Conn>
@@ -85,10 +92,10 @@ func (c *conn) ExecContext(ctx context.Context, query string, args []driver.Name
 	}
 
 	d := ignite3.QuerySQLFieldsData{
-		Schema:           c.info.Schema,
-		PageSize:         10000,
-		Query:            query,
-		Timeout:          c.info.Timeout,
+		Schema:   c.info.Schema,
+		PageSize: c.info.PageSize,
+		Query:    query,
+		Timeout:  c.info.Timeout,
 	}
 	if args != nil {
 		l := len(args)
@@ -106,13 +113,24 @@ func (c *conn) ExecContext(ctx context.Context, query string, args []driver.Name
 		}
 	}
 
-	res, err := c.client.QuerySQLFields(d)
+	res, err := c.client.QuerySQLFieldsContext(ctx, d)
 	if err != nil {
+		if ctx.Err() != nil {
+			// The socket was aborted by the ctx watchdog: the response stream is no longer
+			// usable, so the connection must be dropped instead of returned to the pool.
+			return nil, driver.ErrBadConn
+		}
 		return nil, errors.Wrapf(err, "failed to execute query")
 	}
 
 	if res.HasMore {
-		if err = c.resourceClose(res.ResponseId); err != nil {
+		if ctx.Err() != nil {
+			// Same as above: the cursor dies with the connection, database/sql drops it.
+			return nil, driver.ErrBadConn
+		}
+		// ResourceId is the server cursor id. ResponseId is the id of the request that produced
+		// the result and closing a cursor with it leaves the server cursor open.
+		if err = c.resourceClose(ctx, res.ResourceId); err != nil {
 			return nil, errors.Wrapf(err, "failed to close server cursor")
 		}
 	}
@@ -183,12 +201,15 @@ func (c *conn) QueryContext(ctx context.Context, query string, args []driver.Nam
 		}
 	}
 
-	r, err := c.client.QuerySQLFieldsRaw(d)
+	r, err := c.client.QuerySQLFieldsRawContext(ctx, d)
 	if err != nil {
+		if ctx.Err() != nil {
+			return nil, driver.ErrBadConn
+		}
 		return nil, errors.Wrapf(err, "failed to execute query")
 	}
 
-	return newRows(c, r)
+	return newRows(ctx, c, r)
 }
 
 // </driver.QueryerContext>
@@ -206,7 +227,7 @@ func (c *conn) QueryNexPageContext(ctx context.Context, cursorID int64) (*ignite
 	if !c.isConnected() {
 		return nil, driver.ErrBadConn
 	}
-	return c.client.QuerySQLFieldsCursorGetPageRaw(cursorID)
+	return c.client.QuerySQLFieldsCursorGetPageRawContext(ctx, cursorID)
 }
 
 // Connect opens connection with protocol version v1

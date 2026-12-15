@@ -99,14 +99,7 @@ func TestDriver_parseURL(t *testing.T) {
 					"&tls=yes" +
 					"&tls-insecure-skip-verify=yes" +
 					"&page-size=100" +
-					"&max-rows=99" +
-					"&timeout=5555" +
-					"&distributed-joins=yes" +
-					"&local-query=yes" +
-					"&replicated-only=yes" +
-					"&enforce-join-order=yes" +
-					"&collocated=yes" +
-					"&lazy-query=yes",
+					"&timeout=5555",
 			},
 			want: common.ConnInfo{
 				URL: "tcp://localhost:10800/TestDB2?" +
@@ -117,14 +110,7 @@ func TestDriver_parseURL(t *testing.T) {
 					"&tls=yes" +
 					"&tls-insecure-skip-verify=yes" +
 					"&page-size=100" +
-					"&max-rows=99" +
-					"&timeout=5555" +
-					"&distributed-joins=yes" +
-					"&local-query=yes" +
-					"&replicated-only=yes" +
-					"&enforce-join-order=yes" +
-					"&collocated=yes" +
-					"&lazy-query=yes",
+					"&timeout=5555",
 				ConnInfo: ignite3.ConnInfo{
 					Network:  "tcp",
 					Host:     "localhost",
@@ -138,17 +124,10 @@ func TestDriver_parseURL(t *testing.T) {
 						InsecureSkipVerify: true,
 					},
 				},
-				Cache:            "TestDB2",
-				Schema:           "SCHEMA",
-				PageSize:         100,
-				MaxRows:          99,
-				Timeout:          5555,
-				DistributedJoins: true,
-				LocalQuery:       true,
-				ReplicatedOnly:   true,
-				EnforceJoinOrder: true,
-				Collocated:       true,
-				LazyQuery:        true,
+				Cache:    "TestDB2",
+				Schema:   "SCHEMA",
+				PageSize: 100,
+				Timeout:  5555,
 			},
 		},
 		{
@@ -163,7 +142,7 @@ func TestDriver_parseURL(t *testing.T) {
 					Network: "tcp",
 					Host:    "localhost",
 					Port:    10800,
-					Major:   1,
+					Major:   3,
 					Minor:   0,
 					Patch:   0,
 				},
@@ -184,7 +163,7 @@ func TestDriver_parseURL(t *testing.T) {
 					Network: "tcp",
 					Host:    "localhost",
 					Port:    10800,
-					Major:   1,
+					Major:   3,
 					Minor:   0,
 					Patch:   0,
 				},

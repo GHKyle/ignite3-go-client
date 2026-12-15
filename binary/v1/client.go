@@ -2,13 +2,15 @@ package ignite3
 
 import (
 	"bufio"
+	"context"
 	"crypto/tls"
-	"fmt"
 	"net"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
-	//"time"
+	"sync/atomic"
+	"time"
 
 	"github.com/GHKyle/ignite3-go-client/binary/errors"
 	"github.com/GHKyle/ignite3-go-client/debug"
@@ -36,6 +38,10 @@ type Client interface {
 
 	// Do sends request and receives response
 	Do(req Request, res Response) error
+
+	// DoContext is equal to Do but honors ctx: as soon as ctx is done the pending socket
+	// operation is aborted, so a request stuck waiting for the server no longer blocks forever.
+	DoContext(ctx context.Context, req Request, res Response) error
 
 	// Close closes connection.
 	// Returns:
@@ -192,13 +198,22 @@ type Client interface {
 	// Used for SQL driver to reduce memory allocations.
 	QuerySQLFieldsRaw(data QuerySQLFieldsData) (*ResponseOperation, error)
 
+	// QuerySQLFieldsRawContext is QuerySQLFieldsRaw honoring ctx.
+	QuerySQLFieldsRawContext(ctx context.Context, data QuerySQLFieldsData) (*ResponseOperation, error)
+
 	// QuerySQLFields performs SQL fields query.
 	// https://apacheignite.readme.io/docs/binary-client-protocol-sql-operations#section-op_query_sql_fields
 	QuerySQLFields(data QuerySQLFieldsData) (QuerySQLResult, error)
 
+	// QuerySQLFieldsContext is QuerySQLFields honoring ctx.
+	QuerySQLFieldsContext(ctx context.Context, data QuerySQLFieldsData) (QuerySQLResult, error)
+
 	// QuerySQLFieldsCursorGetPageRaw is equal to QuerySQLFieldsCursorGetPage but return raw Response object.
 	// Used for SQL driver to reduce memory allocations.
 	QuerySQLFieldsCursorGetPageRaw(id int64) (*ResponseOperation, error)
+
+	// QuerySQLFieldsCursorGetPageRawContext is QuerySQLFieldsCursorGetPageRaw honoring ctx.
+	QuerySQLFieldsCursorGetPageRawContext(ctx context.Context, id int64) (*ResponseOperation, error)
 
 	// QuerySQLFieldsCursorGetPage retrieves the next query result page by cursor id from QuerySQLFields.
 	// https://apacheignite.readme.io/docs/binary-client-protocol-sql-operations#section-op_query_sql_fields_cursor_get_page
@@ -216,6 +231,9 @@ type Client interface {
 	// https://apacheignite.readme.io/docs/binary-client-protocol-sql-operations#section-op_resource_close
 	ResourceClose(id int64) error
 
+	// ResourceCloseContext is ResourceClose honoring ctx.
+	ResourceCloseContext(ctx context.Context, id int64) error
+
 	// GetTableSchema loads the latest schema (columns, types and key columns) of a table.
 	GetTableSchema(tableId int) (*TableSchema, error)
 
@@ -227,39 +245,104 @@ type Client interface {
 	// plain key-based write: no parsing, no planning, no plan cache entries and no table scan.
 	TableUpsertAll(tableId int, schemaVersion int, rows [][]byte) error
 
+	// TableUpsertAllContext is TableUpsertAll honoring ctx.
+	TableUpsertAllContext(ctx context.Context, tableId int, schemaVersion int, rows [][]byte) error
+
 	// TableDeleteAll deletes binary tuple rows by key.
 	TableDeleteAll(tableId int, schemaVersion int, keys [][]byte) error
+
+	// TableDeleteAllContext is TableDeleteAll honoring ctx.
+	TableDeleteAllContext(ctx context.Context, tableId int, schemaVersion int, keys [][]byte) error
 }
 
+// client is the only implementation of Client. It must not embed the Client interface itself:
+// embedding an interface hides every method that has no concrete implementation behind a nil
+// field, turning a compile error into a nil pointer panic at call time.
 type client struct {
-	debugID   string
-	conn      net.Conn
-	mutex     *sync.Mutex
-	quit      chan struct{}
-	RequestId int64 // A request ID, incremented after each request (heartbeat, operation, ...) FIXME: Increment it!
+	debugID string
+	// connPtr holds the connection. It is accessed atomically because Close must be able to
+	// abort a request that is blocked inside DoContext while DoContext holds the mutex.
+	connPtr atomic.Pointer[net.Conn]
+	mutex   *sync.Mutex
+	quit    chan struct{}
+	// RequestId is the id of the last request sent. It must only be read or written through
+	// nextRequestID, which holds the mutex.
+	RequestId int64
+}
 
-	Client
+// client must satisfy the whole Client interface at compile time.
+var _ Client = (*client)(nil)
+
+// netConn returns the current connection, or nil when the client is closed.
+func (c *client) netConn() net.Conn {
+	if p := c.connPtr.Load(); p != nil {
+		return *p
+	}
+	return nil
+}
+
+// nextRequestID reserves the next request id. Reading and incrementing RequestId outside of the
+// mutex races with every concurrent operation.
+func (c *client) nextRequestID() int64 {
+	c.mutex.Lock()
+	defer c.mutex.Unlock()
+	c.RequestId++
+	return c.RequestId
 }
 
 // IsConnected return true if connection to the cluster is active
 func (c *client) Connected() bool {
-	return c.conn != nil
+	return c.netConn() != nil
 }
 
 // Do sends request and receives response
 func (c *client) Do(req Request, res Response) error {
+	return c.DoContext(context.Background(), req, res)
+}
+
+// DoContext sends request and receives response, aborting the pending socket operation as soon
+// as ctx is done.
+//
+// The thin client protocol cannot cancel a running request on the same connection (OP_SQL_CANCEL_EXECUTE
+// has to be sent while this connection is busy), so cancellation is implemented by pushing the
+// socket deadline to "now": the blocked read returns immediately and the connection is left in an
+// undefined state, so the caller must treat the error as fatal and drop the connection.
+func (c *client) DoContext(ctx context.Context, req Request, res Response) error {
 	c.mutex.Lock()
 	defer c.mutex.Unlock()
 
+	conn := c.netConn()
+	if conn == nil {
+		return errors.Errorf("client is not connected")
+	}
+
+	// The watchdog must cover the whole request-response round trip: a query stuck waiting for
+	// the server is exactly the case that must be interruptible.
+	stop := make(chan struct{})
+	defer close(stop)
+	if ctx != nil && ctx.Done() != nil {
+		if deadline, ok := ctx.Deadline(); ok {
+			if err := conn.SetDeadline(deadline); err != nil {
+				return errors.Wrapf(err, "failed to set request deadline")
+			}
+		}
+		go func() {
+			select {
+			case <-ctx.Done():
+				// Abort the blocked read or write now. The response stream is unusable afterwards.
+				_ = conn.SetDeadline(time.Now())
+			case <-stop:
+			}
+		}()
+	}
+
 	// send request
-	if _, err := req.WriteTo(c.conn); err != nil {
+	if _, err := req.WriteTo(conn); err != nil {
 		return errors.Wrapf(err, "failed to send request to server")
 	}
-	// Increment client.RequestId
-	c.RequestId++
 
 	// receive response
-	_, err := res.ReadFrom(bufio.NewReader(c.conn))
+	_, err := res.ReadFrom(bufio.NewReader(conn))
 
 	return err
 }
@@ -268,20 +351,24 @@ func (c *client) Do(req Request, res Response) error {
 // Returns:
 // nil in case of success.
 // error object in case of error.
+//
+// Close does not take the request mutex on purpose: it must be able to abort a request that is
+// blocked inside DoContext, otherwise closing a connection that hangs on the server would hang
+// too.
 func (c *client) Close() error {
-	if c.Connected() {
-		defer func() { c.conn = nil }()
-		// Stop heartbeat task
-		//close(c.quit)
-		return c.conn.Close()
+	conn := c.connPtr.Swap(nil)
+	if conn == nil {
+		return nil
 	}
-	return nil
+	return (*conn).Close()
 }
 
 // Connect connects to the Apache Ignite cluster
 // Returns: client
 func Connect(ci ConnInfo) (Client, error) {
-	address := fmt.Sprintf("%s:%d", ci.Host, ci.Port)
+	// JoinHostPort brackets IPv6 literals; "%s:%d" would produce "::1:10800", which net.Dial
+	// rejects.
+	address := net.JoinHostPort(ci.Host, strconv.Itoa(ci.Port))
 
 	// connect
 	var conn net.Conn
@@ -295,8 +382,9 @@ func Connect(ci ConnInfo) (Client, error) {
 		return nil, errors.Wrapf(err, "failed to open connection")
 	}
 
-	c := &client{conn: conn, debugID: strings.Join([]string{"network=", ci.Network, "', address='", address, "'"}, ""),
+	c := &client{debugID: strings.Join([]string{"network=", ci.Network, "', address='", address, "'"}, ""),
 		mutex: &sync.Mutex{}}
+	c.connPtr.Store(&conn)
 	runtime.SetFinalizer(c, clientFinalizer)
 
 	// request and response
@@ -336,9 +424,9 @@ func Connect(ci ConnInfo) (Client, error) {
 }
 
 func (c *client) SendHeartbeat() error {
-	req := NewRequestHeartbeat(c.RequestId)
-	res := NewResponseHeartbeat(c.RequestId)
-	c.RequestId++
+	reqID := c.nextRequestID()
+	req := NewRequestHeartbeat(reqID)
+	res := NewResponseHeartbeat(reqID)
 	// execute operation
 	if err := c.Do(req, res); err != nil {
 		return errors.Wrapf(err, "failed to execute OP_HEARTBEAT operation")

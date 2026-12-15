@@ -64,7 +64,9 @@ func NewClientPartitionAwarenessMetadataFromReader(r io.Reader, sqlDirectMapping
 		cpam.DirectTxMode = NewClientDirectTxModeFromByte(uint8(ctxm))
 	}
 	
-	fmt.Printf("DEBUG: in NewClientPartitionAwarenessMetadataFromReader: cpam = %v\n", cpam)
+	if Debug {
+		fmt.Printf("DEBUG: in NewClientPartitionAwarenessMetadataFromReader: cpam = %v\n", cpam)
+	}
 	
 	return &cpam, nil
 }

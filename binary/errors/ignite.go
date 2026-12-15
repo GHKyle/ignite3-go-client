@@ -49,5 +49,7 @@ func Wrapf(err error, format string, a ...interface{}) error {
 		original.message = m
 		return original
 	}
-	return Errorf(m)
+	// m is already formatted: pass it as an argument instead of a format string, otherwise a
+	// server message containing a percent sign would be re-interpreted as a verb.
+	return fmt.Errorf("%s", m)
 }

@@ -2,6 +2,7 @@ package ignite3
 
 import (
 	"bytes"
+	"context"
 	"strings"
 
 	"github.com/GHKyle/ignite3-go-client/binary/errors"
@@ -55,16 +56,27 @@ func (t *Table) SchemaVersion() int { return t.Schema.Version }
 // TableUpsertAll inserts or overwrites rows by key. Every row must be a full binary tuple
 // produced by BuildBinaryTuple using the table columns in schema order.
 func (c *client) TableUpsertAll(tableId int, schemaVersion int, rows [][]byte) error {
-	return c.tupleWriteAll(OpTupleUpsertAll, tableId, schemaVersion, rows)
+	return c.TableUpsertAllContext(context.Background(), tableId, schemaVersion, rows)
+}
+
+// TableUpsertAllContext is TableUpsertAll honoring ctx: a write that the server never answers
+// is aborted as soon as ctx is done instead of blocking the caller forever.
+func (c *client) TableUpsertAllContext(ctx context.Context, tableId int, schemaVersion int, rows [][]byte) error {
+	return c.tupleWriteAll(ctx, OpTupleUpsertAll, tableId, schemaVersion, rows)
 }
 
 // TableDeleteAll deletes rows by key. Every key must be a binary tuple built from the table
 // key columns in key order.
 func (c *client) TableDeleteAll(tableId int, schemaVersion int, keys [][]byte) error {
-	return c.tupleWriteAll(OpTupleDeleteAll, tableId, schemaVersion, keys)
+	return c.TableDeleteAllContext(context.Background(), tableId, schemaVersion, keys)
 }
 
-func (c *client) tupleWriteAll(opCode int16, tableId int, schemaVersion int, tuples [][]byte) error {
+// TableDeleteAllContext is TableDeleteAll honoring ctx.
+func (c *client) TableDeleteAllContext(ctx context.Context, tableId int, schemaVersion int, keys [][]byte) error {
+	return c.tupleWriteAll(ctx, OpTupleDeleteAll, tableId, schemaVersion, keys)
+}
+
+func (c *client) tupleWriteAll(ctx context.Context, opCode int16, tableId int, schemaVersion int, tuples [][]byte) error {
 	if len(tuples) == 0 {
 		return nil
 	}
@@ -96,10 +108,10 @@ func (c *client) tupleWriteAll(opCode int16, tableId int, schemaVersion int, tup
 		}
 	}
 
-	req := NewRequestOperation(opCode, c.RequestId, buf.Bytes())
+	req := NewRequestOperation(opCode, c.nextRequestID(), buf.Bytes())
 	res := NewResponseOperation(req.RequestId)
 
-	if err := c.Do(req, res); err != nil {
+	if err := c.DoContext(ctx, req, res); err != nil {
 		return errors.Wrapf(err, "failed to execute tuple operation %d", opCode)
 	}
 
@@ -109,6 +121,11 @@ func (c *client) tupleWriteAll(opCode int16, tableId int, schemaVersion int, tup
 // UpsertAll inserts or overwrites the given rows (full rows, identified by the primary key).
 // Each row maps a column name (case insensitive) to a value; missing columns are written as NULL.
 func (t *Table) UpsertAll(rows []map[string]interface{}) error {
+	return t.UpsertAllContext(context.Background(), rows)
+}
+
+// UpsertAllContext is UpsertAll honoring ctx.
+func (t *Table) UpsertAllContext(ctx context.Context, rows []map[string]interface{}) error {
 	if len(rows) == 0 {
 		return nil
 	}
@@ -122,11 +139,16 @@ func (t *Table) UpsertAll(rows []map[string]interface{}) error {
 		tuples = append(tuples, tuple)
 	}
 
-	return t.c.TableUpsertAll(t.Id, t.Schema.Version, tuples)
+	return t.c.TableUpsertAllContext(ctx, t.Id, t.Schema.Version, tuples)
 }
 
 // DeleteAll deletes the rows identified by the given keys.
 func (t *Table) DeleteAll(keys []map[string]interface{}) error {
+	return t.DeleteAllContext(context.Background(), keys)
+}
+
+// DeleteAllContext is DeleteAll honoring ctx.
+func (t *Table) DeleteAllContext(ctx context.Context, keys []map[string]interface{}) error {
 	if len(keys) == 0 {
 		return nil
 	}
@@ -140,7 +162,7 @@ func (t *Table) DeleteAll(keys []map[string]interface{}) error {
 		tuples = append(tuples, tuple)
 	}
 
-	return t.c.TableDeleteAll(t.Id, t.Schema.Version, tuples)
+	return t.c.TableDeleteAllContext(ctx, t.Id, t.Schema.Version, tuples)
 }
 
 // buildTuple encodes one row (keyOnly == false) or one key (keyOnly == true) as a binary tuple.
